@@ -39,7 +39,7 @@ static float RefTemp = 40; // 恒温设定温度
 // Pitch速度反馈低通：仅用于Pitch电机速度环，原始INS.Gyro及姿态解算输入保留。
 static float pitch_gyro_filtered; // rad/s，Orbit可与原始Gyro[1]对照
 static uint8_t pitch_gyro_filter_initialized;
-static const float pitch_gyro_filter_rc_s = 0.007957747f; // 时间常数(s)，1/(2*pi*20Hz)
+static const float pitch_gyro_filter_rc_s = 0.005305165f; // 时间常数(s)，1/(2*pi*30Hz)
 
 // Yaw速度反馈低通：独立保存Z轴历史，仅用于Yaw电机速度环。
 static float yaw_gyro_filtered;                          // rad/s，可与原始Gyro[2]对照

@@ -182,6 +182,61 @@ static void DJIMotorLostCallback(void *motor_ptr)
     LOGWARNING("[dji_motor] Motor lost, can bus [%d] , id [%d]", can_bus, motor->motor_can_instance->tx_id);
 }
 
+static void DJIMotorDOBResetState(Motor_DOB_s *dob)
+{
+    dob->initialized = 0;
+    dob->q_command_torque_nm = 0.0f;
+    dob->q_speed_rad_s = 0.0f;
+    dob->previous_applied_command = 0.0f;
+    dob->disturbance_torque_nm = 0.0f;
+    dob->compensation_command = 0.0f;
+}
+
+/*
+ * Nominal plant: J * d(omega)/dt = tau_motor - tau_load.
+ * Q(s) = wc/(s+wc), so tau_load_hat = Q(tau_motor) - J*wc*(omega-Q(omega)).
+ * The backward-Euler Q update makes the derivative term realizable without a raw derivative.
+ */
+static float DJIMotorDOBCalculate(DJIMotorInstance *motor, float speed_rad_s, float dt)
+{
+    Motor_DOB_s *dob = &motor->dob;
+    if (!dob->enabled || !isfinite(speed_rad_s) || !isfinite(dt) || dt <= 0.0f || dt > 0.02f)
+    {
+        DJIMotorDOBResetState(dob);
+        return 0.0f;
+    }
+
+    if (!dob->initialized)
+    {
+        dob->q_speed_rad_s = speed_rad_s;
+        dob->q_command_torque_nm = dob->previous_applied_command * dob->torque_per_command_nm;
+        dob->disturbance_torque_nm = 0.0f;
+        dob->compensation_command = 0.0f;
+        dob->initialized = 1;
+        return 0.0f;
+    }
+
+    const float omega_c = 6.28318530718f * dob->q_cutoff_hz;
+    const float alpha = (dt * omega_c) / (1.0f + dt * omega_c);
+    const float previous_torque_nm = dob->previous_applied_command * dob->torque_per_command_nm;
+    dob->q_speed_rad_s += alpha * (speed_rad_s - dob->q_speed_rad_s);
+    dob->q_command_torque_nm += alpha * (previous_torque_nm - dob->q_command_torque_nm);
+
+    dob->disturbance_torque_nm = dob->q_command_torque_nm -
+                                  dob->inertia_kg_m2 * omega_c * (speed_rad_s - dob->q_speed_rad_s);
+    dob->compensation_command = dob->compensation_gain *
+                                dob->disturbance_torque_nm / dob->torque_per_command_nm;
+    LIMIT_MIN_MAX(dob->compensation_command,
+                  -dob->compensation_limit_command,
+                  dob->compensation_limit_command);
+    if (!isfinite(dob->compensation_command))
+    {
+        DJIMotorDOBResetState(dob);
+        return 0.0f;
+    }
+    return dob->compensation_command;
+}
+
 // 电机初始化,返回一个电机实例
 DJIMotorInstance *DJIMotorInit(Motor_Init_Config_s *config)
 {
@@ -226,6 +281,34 @@ DJIMotorInstance *DJIMotorInit(Motor_Init_Config_s *config)
     return instance;
 }
 
+void DJIMotorDOBInit(DJIMotorInstance *motor,
+                     float inertia_kg_m2,
+                     float torque_constant_nm_per_amp,
+                     float q_cutoff_hz,
+                     float compensation_limit_command,
+                     float compensation_gain)
+{
+    if (motor == NULL || motor->motor_type != GM6020 ||
+        motor->motor_settings.gm6020_control_mode != GM6020_CURRENT_CONTROL ||
+        !isfinite(inertia_kg_m2) || inertia_kg_m2 <= 0.0f ||
+        !isfinite(torque_constant_nm_per_amp) || torque_constant_nm_per_amp <= 0.0f ||
+        !isfinite(q_cutoff_hz) || q_cutoff_hz <= 0.0f || q_cutoff_hz > 20.0f ||
+        !isfinite(compensation_limit_command) || compensation_limit_command <= 0.0f ||
+        !isfinite(compensation_gain) || compensation_gain < 0.0f || compensation_gain > 1.0f)
+        return;
+
+    memset(&motor->dob, 0, sizeof(motor->dob));
+    motor->dob.inertia_kg_m2 = inertia_kg_m2;
+    motor->dob.torque_per_command_nm = torque_constant_nm_per_amp *
+                                       GM6020_CURRENT_MAX_AMP / GM6020_CURRENT_MAX_CMD;
+    motor->dob.q_cutoff_hz = q_cutoff_hz;
+    motor->dob.compensation_limit_command = compensation_limit_command;
+    if (motor->dob.compensation_limit_command > GM6020_CURRENT_MAX_CMD)
+        motor->dob.compensation_limit_command = GM6020_CURRENT_MAX_CMD;
+    motor->dob.compensation_gain = compensation_gain;
+    motor->dob.enabled = 1;
+}
+
 /* 电流只能通过电机自带传感器监测,后续考虑加入力矩传感器应变片等 */
 //动态改变电机数据的反馈源，速度和角度可变为陀螺仪和编码器反馈
 void DJIMotorChangeFeed(DJIMotorInstance *motor, Closeloop_Type_e loop, Feedback_Source_e type)
@@ -240,7 +323,11 @@ void DJIMotorChangeFeed(DJIMotorInstance *motor, Closeloop_Type_e loop, Feedback
 
 void DJIMotorStop(DJIMotorInstance *motor)
 {
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    motor->ref_ramp_active = 0;                 // 无力立即取消待执行轨迹，不在停止后继续推进
     motor->stop_flag = MOTOR_STOP;
+    __set_PRIMASK(primask);
 }
 
 void DJIMotorEnable(DJIMotorInstance *motor)
@@ -254,10 +341,50 @@ void DJIMotorOuterLoop(DJIMotorInstance *motor, Closeloop_Type_e outer_loop)
     motor->motor_settings.outer_loop_type = outer_loop;
 }
 
-// 设置参考值
+// 调用方在短临界区内读取，避免任务切换读到新旧插值段的混合字段。
+static float DJIMotorReferenceAt(DJIMotorInstance *motor, uint32_t now_ms)
+{
+    float target = motor->motor_controller.pid_ref;
+    if (!motor->ref_ramp_active)
+        return target;
+    uint32_t elapsed_ms = now_ms - motor->ref_ramp_start_ms;
+    if ((float)elapsed_ms >= motor->ref_ramp_duration_ms)
+        return target;                         // 命令断流后只保持终点，不能延续运动
+    float progress = (float)elapsed_ms / motor->ref_ramp_duration_ms;
+    return motor->ref_ramp_start + progress * (target - motor->ref_ramp_start);
+}
+
+// 设置参考值；普通角度/速度命令使用直接给定行为。
 void DJIMotorSetRef(DJIMotorInstance *motor, float ref)
 {
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    motor->ref_ramp_active = 0;
     motor->motor_controller.pid_ref = ref;
+    __set_PRIMASK(primask);
+}
+
+void DJIMotorSetRefInterpolated(DJIMotorInstance *motor, float ref, float duration_ms)
+{
+    if (!isfinite(ref) || !isfinite(duration_ms) || duration_ms <= 0.0f)
+    {
+        DJIMotorSetRef(motor, isfinite(ref) ? ref : 0.0f);
+        return;
+    }
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    uint32_t now_ms = HAL_GetTick();
+    // 重复收到相同终点时不重新计时，否则松杆后可能无限拖延到达终点。
+    if (!motor->ref_ramp_active || ref != motor->motor_controller.pid_ref)
+    {
+        float start = DJIMotorReferenceAt(motor, now_ms);
+        motor->ref_ramp_start = isfinite(start) ? start : ref;
+        motor->ref_ramp_start_ms = now_ms;
+        motor->ref_ramp_duration_ms = duration_ms;
+        motor->motor_controller.pid_ref = ref;
+        motor->ref_ramp_active = 1;
+    }
+    __set_PRIMASK(primask);
 }
 
 // 为所有电机实例计算三环PID,发送控制报文
@@ -281,6 +408,8 @@ void DJIMotorControl()
         measure = &motor->measure;
         if (motor->stop_flag == MOTOR_STOP)
         {
+            motor->ref_ramp_active = 0;
+            DJIMotorDOBResetState(&motor->dob);
             // 由电机任务统一复位，避免停止后仍累计积分。
             PIDReset(&motor_controller->angle_PID);
             PIDReset(&motor_controller->speed_PID);
@@ -288,7 +417,10 @@ void DJIMotorControl()
             memset(sender_assignment[motor->sender_group].tx_buff + 2 * motor->message_num, 0, sizeof(uint16_t));
             continue;
         }
-        pid_ref = motor_controller->pid_ref; // 保存设定值,防止motor_controller->pid_ref在计算过程中被修改
+        uint32_t primask = __get_PRIMASK();
+        __disable_irq();
+        pid_ref = DJIMotorReferenceAt(motor, HAL_GetTick()); // 电机任务每次计算按真实毫秒间隔取插值
+        __set_PRIMASK(primask);
         if (motor_setting->motor_reverse_flag == MOTOR_DIRECTION_REVERSE)
             pid_ref *= -1; // 设置反转
 
@@ -317,6 +449,17 @@ void DJIMotorControl()
                 pid_measure = measure->speed_aps;
             // 更新pid_ref进入下一个环
             pid_ref = PIDCalculate(&motor_controller->speed_PID, pid_measure, pid_ref);
+            if (motor->dob.enabled)
+            {
+                // 外部反馈按 rad/s 约定，编码器反馈 speed_aps 为 °/s。
+                float dob_speed_rad_s = motor_setting->speed_feedback_source == OTHER_FEED ?
+                                            pid_measure : pid_measure * 0.01745329252f;
+                pid_ref += DJIMotorDOBCalculate(motor, dob_speed_rad_s, motor_controller->speed_PID.dt);
+            }
+        }
+        else if (motor->dob.enabled)
+        {
+            DJIMotorDOBResetState(&motor->dob);
         }
 
         // 计算电流环,目前只要启用了电流环就计算,不管外层闭环是什么,并且电流只有电机自身传感器的反馈
@@ -340,6 +483,14 @@ void DJIMotorControl()
         }
         // 获取最终输出
         set = (int16_t)pid_ref;
+
+        if (motor->dob.enabled)
+        {
+            float applied_command = (float)set;
+            if (motor_setting->feedback_reverse_flag == FEEDBACK_DIRECTION_REVERSE)
+                applied_command *= -1.0f;
+            motor->dob.previous_applied_command = applied_command;
+        }
 
         // 分组填入发送数据
         group = motor->sender_group;   //在MotorSenderGrouping函数被设置

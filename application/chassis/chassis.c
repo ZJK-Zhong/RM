@@ -23,6 +23,7 @@
 #include "bsp_dwt.h"
 #include "referee_UI.h"
 #include "arm_math.h"
+#include <math.h>
 
 /* 根据robot_def.h中的macro自动计算的参数 */
 #define HALF_WHEEL_BASE (WHEEL_BASE / 2.0f)     // 半轴距
@@ -55,8 +56,9 @@ static attitude_t* IMU_DATA;
 
 static float normalize_rad(float deg);
 
-/* 用于自旋变速策略的时间变量 */
-// static float t;
+// 遥控原地旋转每圈先慢转，其余角度按半正弦加速、减速。
+#define SPIN_SLOW_DEG   125.0f  // 慢转区间，单位°，取值 [0, 360)
+#define SPIN_SLOW_RATIO 0.2f    // 慢转速度占峰值的比例，取值 (0, 1]
 
 /* 私有函数计算的中介变量,设为静态避免参数传递的开销 */
 static float chassis_vx, chassis_vy;                      // 将云台系的速度投影到底盘
@@ -92,8 +94,8 @@ void ChassisInit()
         .can_init_config.can_handle = &hcan1,    //暂时改为can2
         .controller_param_init_config = {
             .speed_PID = {
-                .Kp = 10, // 4.5
-                .Ki = 0,   // 0
+                .Kp = 25, // 4.5
+                .Ki = 100,   // 0
                 .Kd = 0,   // 0
                 .IntegralLimit = 3000,
                 .Improve = PID_Integral_Limit | PID_Derivative_On_Measurement,
@@ -171,6 +173,19 @@ void ChassisInit()
 #endif // ONE_BOARD
 }
 
+// 用底盘相对角度作为相位，跨圈和切换模式时无需维护计时器。
+static float SpinSpeedFactor(float angle_deg)
+{
+    float phase = fmodf(angle_deg, 360.0f);
+    if (phase < 0.0f)
+        phase += 360.0f;
+    if (phase <= SPIN_SLOW_DEG)
+        return SPIN_SLOW_RATIO;
+
+    float progress = (phase - SPIN_SLOW_DEG) / (360.0f - SPIN_SLOW_DEG);
+    return SPIN_SLOW_RATIO + (1.0f - SPIN_SLOW_RATIO) * arm_sin_f32(PI * progress);
+}
+
 #define LF_CENTER ((HALF_TRACK_WIDTH + CENTER_GIMBAL_OFFSET_X + HALF_WHEEL_BASE - CENTER_GIMBAL_OFFSET_Y) * DEGREE_2_RAD)
 #define RF_CENTER ((HALF_TRACK_WIDTH - CENTER_GIMBAL_OFFSET_X + HALF_WHEEL_BASE - CENTER_GIMBAL_OFFSET_Y) * DEGREE_2_RAD)
 #define LB_CENTER ((HALF_TRACK_WIDTH + CENTER_GIMBAL_OFFSET_X + HALF_WHEEL_BASE + CENTER_GIMBAL_OFFSET_Y) * DEGREE_2_RAD)
@@ -209,7 +224,7 @@ static void OminiCalculate()
     }
     else if(chassis_cmd_recv.mode==2)
     {
-        //小陀螺跟随模式底盘
+        //原地旋转跟随模式底盘
         vt_lf =   vx - vy + vw; 
         vt_rf =   - vx - vy + vw;
         vt_lb =  vx + vy + vw;
@@ -312,12 +327,14 @@ void ChassisTask()
     case CHASSIS_NO_FOLLOW: // 底盘不旋转,但维持全向机动,一般用于调整云台姿态
         chassis_cmd_recv.wz = 0;
         break;
-    case CHASSIS_FOLLOW_GIMBAL_YAW: // 跟随云台,不单独设置pid,以误差角度平方为速度输出
-        chassis_cmd_recv.wz = 0.15 *chassis_cmd_recv.offset_angle ;//+ 0.00f * chassis_cmd_recv.offset_angle * abs(chassis_cmd_recv.offset_angle);
+    case CHASSIS_FOLLOW_GIMBAL_YAW:
+        chassis_cmd_recv.wz = 0.20f * chassis_cmd_recv.offset_angle;
         break;
-    case CHASSIS_ROTATE: // 自旋,同时保持全向机动;当前wz维持定值,后续增加不规则的变速策略
-        chassis_cmd_recv.wz=chassis_cmd_recv.chassis_spin_speed;
-        // chassis_cmd_recv.wz = 12.0f;
+    case CHASSIS_ROTATE:
+        // 导航直接使用上位机转速。遥控以原定速为峰值，底盘相位与 offset_angle 方向相反。
+        chassis_cmd_recv.wz = chassis_cmd_recv.chassis_spin_speed;
+        if (chassis_cmd_recv.mode == 2)
+            chassis_cmd_recv.wz *= SpinSpeedFactor(-chassis_cmd_recv.offset_angle);
         break;
     default:
         break;
@@ -360,9 +377,9 @@ void ChassisTask()
     EstimateSpeed();
 
     // // 获取裁判系统数据   建议将裁判系统与底盘分离，所以此处数据应使用消息中心发送
-    // // 我方颜色id小于7是红色,大于7是蓝色,注意这里发送的是对方的颜色, 0:blue , 1:red
+    // // 己方颜色id小于7是红色,大于7是蓝色,注意这里发送的是对方的颜色, 0:blue , 1:red
     // chassis_feedback_data.enemy_color = referee_data->GameRobotState.robot_id > 7 ? 1 : 0;
-    // // 当前只做了17mm热量的数据获取,后续根据robot_def中的宏切换双枪管和英雄42mm的情况
+    // // 当前只适配了原裁判协议的17mm发射热量数据;若需要其他通道,需按实机修改
     // chassis_feedback_data.bullet_speed = referee_data->GameRobotState.shooter_id1_17mm_speed_limit;
     // chassis_feedback_data.rest_heat = referee_data->PowerHeatData.shooter_heat0;
 

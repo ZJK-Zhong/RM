@@ -91,11 +91,12 @@ typedef struct
 {
     struct
     {
+        // 四个摇杆轴直接使用解析后的原始刻度，正常范围±660，不加低通或死区。
         int16_t rocker_l_; // 左水平
         int16_t rocker_l1; // 左竖直
         int16_t rocker_r_; // 右水平
         int16_t rocker_r1; // 右竖直
-        int16_t dial;      // 侧边拨轮
+        int16_t dial;      // 侧边拨轮，保留原始刻度，不滤波，供急停使用
 
         uint8_t switch_left;  // 左侧开关
         uint8_t switch_right; // 右侧开关

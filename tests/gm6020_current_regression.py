@@ -1,9 +1,9 @@
 """Run production DJI grouping/control functions as native C with CAN/PID stubs.
 
 Usage: python tests/gm6020_current_regression.py --cc path/to/gcc
-Checks protocol routing/packing/limits/stop, production Pitch direct feedforward
-and the independent Yaw/Pitch gyro low-pass response and feedback routing,
-not electrical behavior, gravity balance or RTOS preemption.
+Checks protocol routing/packing/limits/stop, Yaw DOB load estimation and bounded
+compensation, Pitch direct feedforward, and Yaw/Pitch gyro feedback routing.
+It does not model electrical behavior, mechanical balance or RTOS preemption.
 """
 import argparse
 from pathlib import Path
@@ -16,6 +16,10 @@ source = (root / "modules/motor/DJImotor/dji_motor.c").read_text(encoding="utf-8
 header = (root / "modules/motor/DJImotor/dji_motor.h").read_text(encoding="utf-8")
 definitions = (root / "modules/motor/motor_def.h").read_text(encoding="utf-8")
 gimbal_source = (root / "application/gimbal/gimbal.c").read_text(encoding="utf-8")
+cmd_source = (root / "application/cmd/robot_cmd.c").read_text(encoding="utf-8")
+reset_match = re.search(r"static void reset_control_outputs\(void\).*?\n\}", cmd_source, re.S)
+assert reset_match and re.search(r"gimbal_cmd_send\.rc_ref_ramp_ms\s*=\s*0\.0f", reset_match[0]), \
+    "Non-manual command paths must default to direct references"
 robot_def = (root / "application/robot_def.h").read_text(encoding="utf-8")
 ins_source = (root / "modules/imu/ins_task.c").read_text(encoding="utf-8")
 pitch_start = gimbal_source.index("Motor_Init_Config_s pitch_config = {")
@@ -25,12 +29,13 @@ yaw_config = gimbal_source[yaw_start:gimbal_source.index("\n    };", yaw_start) 
 gravity_globals = "\n".join(re.findall(
     r"^static (?:volatile |const )?float pitch_gravity_ff(?:_target|_limit)?\s*=[^;]+;",
     gimbal_source, re.M))
+dob_globals = "\n".join(re.findall(r"^static const float yaw_dob_[^;]+;", gimbal_source, re.M))
 filter_globals = ins_source[ins_source.index("// Pitch速度反馈低通"):
                             ins_source.index("static void IMU_Param_Correction")]
 
 
 def function(name, text=source):
-    m = re.search(r"(?:static\s+)?(?:void\s+|float\s*\*\s*)" + name + r"\([^)]*\)\s*\{", text)
+    m = re.search(r"(?:static\s+)?(?:void\s+|float\s*\*?\s*)" + name + r"\([^)]*\)\s*\{", text)
     assert m, name
     depth = 1
     for end in range(m.end(), len(text)):
@@ -63,7 +68,7 @@ typedef struct CANInstance {
     unsigned tx_id, rx_id;
 } CANInstance;
 typedef struct { CAN_HandleTypeDef *can_handle; unsigned tx_id, rx_id; } CAN_Init_Config_s;
-typedef struct { float Ref, Measure, Output, Iout; } PIDInstance;
+typedef struct { float Ref, Measure, Output, Iout, dt; } PIDInstance;
 typedef struct { float Kp, Ki, Kd, IntegralLimit, MaxOut, DeadBand; unsigned Improve; } PID_Init_Config_s;
 #define PID_Integral_Limit 1
 #define PID_Derivative_On_Measurement 8
@@ -75,12 +80,17 @@ static void test_log_error(const char *format, ...) { (void)format; abort(); }
 """
 config_defs = definitions[definitions.index("#define LIMIT_MIN_MAX"):definitions.index("#endif")]
 motor_types = header[header.index("typedef struct"):header.index("/**\n * @brief 调用")]
-macros = "\n".join(re.findall(r"^#define (?:DJI_MOTOR_CNT|GM6020_CURRENT_MAX_CMD)\s+[^\n]+", header, re.M))
+macros = "\n".join(re.findall(r"^#define (?:DJI_MOTOR_CNT|GM6020_CURRENT_MAX_CMD|GM6020_CURRENT_MAX_AMP)\s+[^\n]+", header, re.M))
 globals_code = source[source.index("#define DJI_SENDER_GROUP_COUNT"):source.index("static void MotorSenderGrouping")]
 stubs = r"""
 static CANInstance sent[16];
 static unsigned sent_count;
 static int pid_calls;
+static uint32_t tick_ms, irq_mask;
+static uint32_t HAL_GetTick(void) { return tick_ms; }
+static uint32_t __get_PRIMASK(void) { return irq_mask; }
+static void __disable_irq(void) { irq_mask = 1; }
+static void __set_PRIMASK(uint32_t mask) { irq_mask = mask; }
 struct TestAttitude { float Pitch, Gyro[3], YawTotalAngle; };
 typedef struct TestAttitude attitude_t;
 static struct TestAttitude imu;
@@ -108,6 +118,9 @@ static Gimbal_Upload_Data_s gimbal_feedback_data, published;
 static DJIMotorInstance yaw_instance, pitch_instance;
 static DJIMotorInstance *yaw_motor = &yaw_instance, *pitch_motor = &pitch_instance;
 static unsigned publications;
+static Gimbal_Ctrl_Cmd_s gimbal_cmd_send;
+static struct { struct { int16_t rocker_l_, rocker_l1; } rc; } rc_data[2];
+#define TEMP 0
 static void SubGetMessage(Subscriber_t *sub, Gimbal_Ctrl_Cmd_s *cmd) {
     (void)sub;
     *cmd = next_cmd;
@@ -118,6 +131,70 @@ static void PubPushMessage(Publisher_t *pub, const Gimbal_Upload_Data_s *data) {
     ++publications;
 }
 """
+dob_checks = r"""
+static void check_yaw_dob(void) {
+    DJIMotorInstance motor = {0};
+    motor.motor_type = GM6020;
+    motor.motor_settings.gm6020_control_mode = GM6020_CURRENT_CONTROL;
+    DJIMotorDOBInit(&motor, .065f, 1.0f, 5.0f, 1000.0f, .5f);
+    assert(motor.dob.enabled);
+    assert(fabsf(motor.dob.inertia_kg_m2 - .065f) < 1e-7f);
+    assert(fabsf(motor.dob.torque_per_command_nm -
+                 3.0f / GM6020_CURRENT_MAX_CMD) < 1e-8f);
+
+    motor.dob.previous_applied_command = GM6020_CURRENT_MAX_CMD;
+    assert(DJIMotorDOBCalculate(&motor, 0.0f, .001f) == 0.0f);
+    for (unsigned i=0; i<300; ++i)
+        DJIMotorDOBCalculate(&motor, 0.0f, .001f);
+    assert(motor.dob.disturbance_torque_nm > 0.0f);
+    assert(motor.dob.compensation_command == 1000.0f);
+
+    DJIMotorDOBResetState(&motor.dob);
+    motor.dob.previous_applied_command = -GM6020_CURRENT_MAX_CMD;
+    assert(DJIMotorDOBCalculate(&motor, 0.0f, .001f) == 0.0f);
+    for (unsigned i=0; i<300; ++i)
+        DJIMotorDOBCalculate(&motor, 0.0f, .001f);
+    assert(motor.dob.disturbance_torque_nm < 0.0f);
+    assert(motor.dob.compensation_command == -1000.0f);
+
+    // A rigid rotor with known torque/load and timing jitter exercises the inertia term.
+    for (unsigned scenario=0; scenario<3; ++scenario) {
+        DJIMotorDOBResetState(&motor.dob);
+        float speed = .3f;
+        const float load = scenario == 0 ? 0.0f : (scenario == 1 ? .08f : -.06f);
+        assert(DJIMotorDOBCalculate(&motor, speed, .001f) == 0.0f);
+        for (unsigned i=0; i<1200; ++i) {
+            const float dt = i%2 ? .0015f : .0005f;
+            const float torque = .15f * sinf((float)i * .01f);
+            motor.dob.previous_applied_command = torque / motor.dob.torque_per_command_nm;
+            speed += dt * (torque - load) / .065f;
+            DJIMotorDOBCalculate(&motor, speed, dt);
+        }
+        assert(fabsf(motor.dob.disturbance_torque_nm - load) < 2e-5f);
+    }
+
+    motor.dob.previous_applied_command = 123.0f;
+    assert(DJIMotorDOBCalculate(&motor, 0.0f, .021f) == 0.0f);
+    assert(motor.dob.enabled && !motor.dob.initialized);
+    assert(motor.dob.previous_applied_command == 0.0f);
+    assert(motor.dob.compensation_command == 0.0f);
+    const float invalid_dt[] = {0.0f, -.001f, NAN, INFINITY};
+    for (unsigned i=0; i<4; ++i) {
+        DJIMotorDOBCalculate(&motor, .3f, .001f);
+        assert(DJIMotorDOBCalculate(&motor, .3f, invalid_dt[i]) == 0.0f);
+        assert(!motor.dob.initialized && motor.dob.previous_applied_command == 0.0f);
+    }
+    assert(DJIMotorDOBCalculate(&motor, NAN, .001f) == 0.0f);
+    assert(!motor.dob.initialized);
+
+    DJIMotorInstance voltage_motor = {0};
+    voltage_motor.motor_type = GM6020;
+    voltage_motor.motor_settings.gm6020_control_mode = GM6020_VOLTAGE_CONTROL;
+    DJIMotorDOBInit(&voltage_motor, .065f, 1.0f, 5.0f, 1000.0f, .5f);
+    assert(!voltage_motor.dob.enabled);
+}
+"""
+
 checks = r"""
 static void check_gimbal_task(void) {
     imu = (attitude_t){.Pitch=8, .Gyro={0, .2f, -.1f}, .YawTotalAngle=725};
@@ -262,14 +339,128 @@ static void register_motor(DJIMotorInstance *motor, unsigned id, Motor_Type_e ty
 static int read_slot(const CANInstance *frame, unsigned slot) {
     return (int16_t)((uint16_t)frame->tx_buff[2*slot] << 8 | frame->tx_buff[2*slot+1]);
 }
+static void check_gimbal_reference_interpolation(void) {
+    clear(); tick_ms = 100; irq_mask = 0;
+    DJIMotorInstance motor;
+    register_motor(&motor, 2, GM6020, GM6020_CURRENT_CONTROL, &hcan2);
+    motor.motor_settings = (Motor_Control_Setting_s){
+        .outer_loop_type=ANGLE_LOOP, .close_loop_type=ANGLE_LOOP | SPEED_LOOP,
+        .motor_reverse_flag=MOTOR_DIRECTION_REVERSE,
+        .angle_feedback_source=OTHER_FEED, .speed_feedback_source=OTHER_FEED};
+    motor.motor_controller.other_angle_feedback_ptr=&imu.Pitch;
+    motor.motor_controller.other_speed_feedback_ptr=&pitch_gyro_filtered;
+    DJIMotorSetRef(&motor, 0);
+    // Same 100-count stick: old endpoint 0.2 deg/5ms, new per-tick reference 0.04 deg/ms.
+    DJIMotorSetRefInterpolated(&motor, .2f, 5);
+    for (unsigned i=0; i<=5; ++i) {
+        tick_ms=100+i; sent_count=0;
+        DJIMotorControl();
+        assert(fabsf(motor.motor_controller.angle_PID.Ref + .04f*i) < 1e-6f);
+        assert(irq_mask==0);
+    }
+    // Nominal steady ramp retains old sensitivity; no cumulative lag grows with time.
+    for (unsigned frame=1; frame<20; ++frame) {
+        tick_ms=100+5*frame;
+        DJIMotorSetRefInterpolated(&motor, .2f*(frame+1), 5);
+        tick_ms+=5; sent_count=0; DJIMotorControl();
+        assert(fabsf(motor.motor_controller.angle_PID.Ref + .2f*(frame+1)) < 1e-5f);
+    }
+    // Early retarget, sign reversal and irregular motor timing preserve continuity/bounds.
+    tick_ms=300; DJIMotorSetRef(&motor, 0);
+    DJIMotorSetRefInterpolated(&motor, 1, 5);
+    tick_ms=302; DJIMotorSetRefInterpolated(&motor, -1, 5);
+    assert(fabsf(DJIMotorReferenceAt(&motor, 302)-.4f)<1e-6f);
+    assert(fabsf(DJIMotorReferenceAt(&motor, 303)-.12f)<1e-6f);
+    assert(DJIMotorReferenceAt(&motor, 307)==-1);
+    assert(DJIMotorReferenceAt(&motor, 1000)==-1); // stale input holds; no extrapolation.
+    // Repeated endpoint cannot postpone completion.
+    tick_ms=1100; DJIMotorSetRef(&motor, 0); DJIMotorSetRefInterpolated(&motor, 1, 5);
+    tick_ms=1102; DJIMotorSetRefInterpolated(&motor, 1, 5);
+    assert(DJIMotorReferenceAt(&motor, 1105)==1);
+    // Ordinary commands and stop cancel interpolation immediately; caller IRQ mask survives.
+    irq_mask=1; DJIMotorSetRef(&motor, 7); assert(irq_mask==1);
+    assert(!motor.ref_ramp_active && DJIMotorReferenceAt(&motor, tick_ms)==7);
+    DJIMotorSetRefInterpolated(&motor, 10, 5); assert(irq_mask==1);
+    irq_mask=0; DJIMotorStop(&motor);
+    assert(!motor.ref_ramp_active && motor.stop_flag==MOTOR_STOP);
+    sent_count=0; DJIMotorControl();
+    assert(read_slot(&sent[0], 1)==0 && motor.motor_controller.angle_PID.Ref==0);
+    tick_ms=UINT32_MAX-2; DJIMotorSetRef(&motor, 0); DJIMotorSetRefInterpolated(&motor, 1, 5);
+    assert(fabsf(DJIMotorReferenceAt(&motor, 0)-.6f)<1e-6f);
+    assert(DJIMotorReferenceAt(&motor, 2)==1);
+    DJIMotorSetRefInterpolated(&motor, NAN, 5);
+    assert(!motor.ref_ramp_active && motor.motor_controller.pid_ref==0);
+    DJIMotorSetRefInterpolated(&motor, 2, 0);
+    assert(!motor.ref_ramp_active && motor.motor_controller.pid_ref==2);
+    // Test the real manual-command function and GimbalTask dispatch, including limit/sign.
+    for (int s = -660; s <= 660; ++s) {
+        gimbal_cmd_send=(Gimbal_Ctrl_Cmd_s){0};
+        rc_data[TEMP].rc.rocker_l_=s;
+        UpdateRCGimbalInput();
+        assert(fabsf(gimbal_cmd_send.yaw - .0008f*s)<1e-7f);
+        assert(gimbal_cmd_send.rc_ref_ramp_ms==5);
+    }
+    rc_data[TEMP].rc.rocker_l_=100;
+    gimbal_cmd_send=(Gimbal_Ctrl_Cmd_s){.gimbal_mode=GIMBAL_GYRO_MODE};
+    rc_data[TEMP].rc.rocker_l1=100;
+    UpdateRCGimbalInput();
+    assert(fabsf(gimbal_cmd_send.pitch-.2f)<1e-6f && gimbal_cmd_send.rc_ref_ramp_ms==5);
+    // Exercise the actual RC -> GimbalTask -> 1 kHz angle PID reference path.
+    clear();
+    register_motor(yaw_motor, 4, GM6020, GM6020_CURRENT_CONTROL, &hcan2);
+    yaw_motor->motor_settings=motor.motor_settings;
+    yaw_motor->motor_controller.other_angle_feedback_ptr=&imu.YawTotalAngle;
+    yaw_motor->motor_controller.other_speed_feedback_ptr=&yaw_gyro_filtered;
+    tick_ms=2000;
+    DJIMotorSetRef(pitch_motor, 0);
+    DJIMotorSetRef(yaw_motor, 0);
+    next_cmd=gimbal_cmd_send;
+    GimbalTask();
+    assert(pitch_motor->ref_ramp_active && yaw_motor->ref_ramp_active);
+    for (unsigned i=0; i<=5; ++i) {
+        tick_ms=2000+i; sent_count=0;
+        DJIMotorControl();
+        assert(fabsf(yaw_motor->motor_controller.angle_PID.Ref + .016f*i)<1e-6f);
+        assert(fabsf(DJIMotorReferenceAt(pitch_motor,tick_ms) - .04f*i)<1e-6f);
+    }
+    rc_data[TEMP].rc.rocker_l_=-100;
+    UpdateRCGimbalInput(); next_cmd=gimbal_cmd_send; GimbalTask();
+    assert(fabsf(DJIMotorReferenceAt(yaw_motor,2006)-.064f)<1e-6f);
+    assert(DJIMotorReferenceAt(yaw_motor,2010)==0);
+    assert(DJIMotorReferenceAt(yaw_motor,2100)==0);
+    // A direct command takes effect immediately, even mid-ramp.
+    tick_ms=2006;
+    next_cmd.rc_ref_ramp_ms=0; next_cmd.pitch=9; next_cmd.yaw=3; GimbalTask();
+    assert(!yaw_motor->ref_ramp_active && yaw_motor->motor_controller.pid_ref==3);
+    assert(!pitch_motor->ref_ramp_active && pitch_motor->motor_controller.pid_ref==9);
+    next_cmd.gimbal_mode=GIMBAL_ZERO_FORCE; GimbalTask();
+    assert(pitch_motor->stop_flag==MOTOR_STOP && pitch_gravity_ff==0);
+    // On re-entry the yaw ramp must not start at the stale pre-stop target.
+    imu.YawTotalAngle=725;
+    tick_ms=2200;
+    next_cmd=(Gimbal_Ctrl_Cmd_s){.gimbal_mode=GIMBAL_GYRO_MODE, .yaw=-724.92f, .rc_ref_ramp_ms=5};
+    GimbalTask();
+    assert(DJIMotorReferenceAt(yaw_motor,2200)==-725);
+    assert(fabsf(DJIMotorReferenceAt(yaw_motor,2201)+724.984f)<1e-4f);
+    assert(DJIMotorReferenceAt(yaw_motor,2205)==next_cmd.yaw);
+    next_cmd.gimbal_mode=GIMBAL_ZERO_FORCE; GimbalTask();
+    assert(yaw_motor->stop_flag==MOTOR_STOP && !yaw_motor->ref_ramp_active);
+    rc_data[TEMP].rc.rocker_l_=0;
+    gimbal_cmd_send.pitch=9.9f; UpdateRCGimbalInput(); assert(gimbal_cmd_send.pitch==10);
+    gimbal_cmd_send.pitch=-19.9f; rc_data[TEMP].rc.rocker_l1=-100;
+    UpdateRCGimbalInput(); assert(gimbal_cmd_send.pitch==-20);
+    clear();
+}
 int main(void) {
     assert(GM6020_CURRENT_MAX_CMD == 16384);
-    check_pitch_gyro_filter(20, .46f, .48f, .14f, .25f);
+    check_yaw_dob();
+    check_pitch_gyro_filter(30, .49f, .50f, .20f, .35f);
     float saved_pitch_feedback = pitch_gyro_filtered;
     check_yaw_gyro_filter(30, .49f, .50f, .20f, .35f);
     assert(pitch_gyro_filtered == saved_pitch_feedback); // independent axis histories
     check_gravity_direct();
     check_gimbal_task();
+    check_gimbal_reference_interpolation();
     DJIMotorInstance motors[4];
     // Production Yaw config must route the filtered Z-axis speed into its PID.
     imu = (attitude_t){.YawTotalAngle=725, .Gyro={0, .125f, .4f}};
@@ -283,6 +474,11 @@ int main(void) {
     Motor_Controller_s *yaw = &motors[0].motor_controller;
     yaw->other_angle_feedback_ptr = yaw_config.controller_param_init_config.other_angle_feedback_ptr;
     yaw->other_speed_feedback_ptr = yaw_config.controller_param_init_config.other_speed_feedback_ptr;
+    DJIMotorDOBInit(&motors[0], yaw_dob_inertia_kg_m2, yaw_dob_torque_constant_nm_per_amp,
+                    yaw_dob_q_cutoff_hz, yaw_dob_compensation_limit_cmd,
+                    yaw_dob_compensation_gain);
+    assert(motors[0].dob.enabled && motors[0].dob.q_cutoff_hz == 5.0f);
+    yaw->speed_PID.dt = .001f;
     yaw_gyro_filtered = -.2f; // deliberately differs from raw Z-axis speed
     yaw->pid_ref = -730;
     yaw->angle_PID.Output = .25f;
@@ -294,6 +490,29 @@ int main(void) {
     assert(imu.Gyro[2] == .4f); // raw data remains available to attitude estimation
     assert(sent_count == 1 && sent[0].can_handle == &hcan2 && sent[0].txconf.StdId == 0x1fe);
     assert(read_slot(&sent[0], 3) == 1234 && read_slot(&sent[0], 1) == 0);
+    // The next pass estimates load from the previous sent command and adds bounded compensation.
+    sent_count = 0;
+    DJIMotorControl();
+    assert(motors[0].dob.disturbance_torque_nm > 0.0f);
+    assert(motors[0].dob.compensation_command > 0.0f && motors[0].dob.compensation_command <= 1000.0f);
+    assert(read_slot(&sent[0], 3) > 1234);
+    yaw->speed_PID.Output = 25000;
+    sent_count = 0;
+    DJIMotorControl();
+    assert(read_slot(&sent[0], 3) == GM6020_CURRENT_MAX_CMD);
+    assert(motors[0].dob.previous_applied_command == GM6020_CURRENT_MAX_CMD);
+    motors[0].stop_flag = MOTOR_STOP;
+    sent_count = 0;
+    DJIMotorControl();
+    assert(!motors[0].dob.initialized && motors[0].dob.previous_applied_command == 0.0f);
+    assert(motors[0].dob.compensation_command == 0.0f && read_slot(&sent[0], 3) == 0);
+    DJIMotorEnable(&motors[0]);
+    yaw->speed_PID.dt = .001f;
+    yaw->speed_PID.Output = 500;
+    sent_count = 0;
+    DJIMotorControl();
+    assert(motors[0].dob.initialized && motors[0].dob.compensation_command == 0.0f);
+    assert(read_slot(&sent[0], 3) == 500);
     // All supported GM6020 IDs, both buses and both modes.
     for (unsigned bus=0; bus<2; ++bus) {
         for (unsigned mode=0; mode<2; ++mode) {
@@ -427,7 +646,7 @@ int main(void) {
     motors[0].stop_flag = MOTOR_STOP;
     DJIMotorControl();
     assert(pid_calls == 6 && read_slot(&sent[0], 1) == 0);
-    puts("GM6020 native C checks passed: protocol/limits/stop; Yaw/Pitch gyro LPF and feedback routing; Pitch cascade/feedforward; gimbal modes, command signs, stop/re-entry and feedback publication.");
+    puts("GM6020 native C checks passed: protocol/limits/stop; Yaw DOB estimate/compensation/reset; Yaw/Pitch gyro LPF and routing; Pitch cascade/feedforward; gimbal modes and references.");
     return 0;
 }
 """
@@ -440,18 +659,22 @@ code += filter_globals + function("PitchGyroFilterUpdate", ins_source)
 code += function("INS_GetPitchGyroFeedback", ins_source)
 code += function("YawGyroFilterUpdate", ins_source)
 code += function("INS_GetYawGyroFeedback", ins_source)
-code += gravity_globals + function("PitchGravityFeedforwardUpdate", gimbal_source)
+code += gravity_globals + dob_globals + function("PitchGravityFeedforwardUpdate", gimbal_source)
 code += "\n".join(typedef(name) for name in
                   ("gimbal_mode_e", "Gimbal_Ctrl_Cmd_s", "Gimbal_Upload_Data_s"))
 code += task_stubs
+code += function("DJIMotorReferenceAt")
 code += "\n".join(function(name) for name in
-                  ("DJIMotorEnable", "DJIMotorStop", "DJIMotorSetRef", "DJIMotorChangeFeed"))
+                  ("DJIMotorEnable", "DJIMotorStop", "DJIMotorSetRef", "DJIMotorSetRefInterpolated", "DJIMotorChangeFeed"))
+code += "\n" + "\n".join(re.findall(r"^#define PITCH_(?:MIN|MAX)\s+[^\n]+", cmd_source, re.M)) + "\n"
+code += function("UpdateRCGimbalInput", cmd_source)
 code += function("GimbalApplyReferences", gimbal_source) + function("GimbalTask", gimbal_source)
 # Run the same response, frequency attenuation and invalid-sample checks on both axes.
 yaw_filter_checks = checks[checks.index("static float filter_gain("):checks.index("static void check_gravity_direct(")]
 yaw_filter_checks = yaw_filter_checks.replace("Pitch", "Yaw").replace("pitch", "yaw").replace("filter_gain", "yaw_filter_gain")
+code += function("DJIMotorDOBResetState") + function("DJIMotorDOBCalculate") + function("DJIMotorDOBInit")
 code += function("MotorSenderGrouping") + function("DJIMotorControl") + yaw_filter_checks
-code += checks.replace("PITCH_CONFIG", pitch_config).replace("YAW_CONFIG", yaw_config)
+code += dob_checks + checks.replace("PITCH_CONFIG", pitch_config).replace("YAW_CONFIG", yaw_config)
 with tempfile.TemporaryDirectory(prefix="gm6020-current-") as temp:
     path = Path(temp)
     (path / "test.c").write_text(code, encoding="utf-8")

@@ -24,7 +24,7 @@
 #define VISION_USE_VCP  // 使用虚拟串口发送视觉数据
 // #define VISION_USE_UART // 使用串口发送视觉数据
 
-/* 机器人重要参数定义,注意根据不同机器人进行修改,浮点数需要以.0或f结尾,无符号以u结尾 */
+/* 哨兵机器人重要参数定义,注意根据实机机械结构进行修改,浮点数需要以.0或f结尾,无符号以u结尾 */
 // 云台参数
 #define YAW_CHASSIS_ALIGN_ECD 3090  // 云台和底盘对齐指向相同方向时的电机编码器值,若对云台有机械改动需要修改
 #define YAW_ECD_GREATER_THAN_4096 0 // ALIGN_ECD值是否大于4096,是为1,否为0;用于计算云台偏转角度
@@ -32,9 +32,12 @@
 #define PITCH_MAX_ANGLE 0           // 云台竖直方向最大角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
 #define PITCH_MIN_ANGLE 0           // 云台竖直方向最小角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
 // 发射参数
-#define ONE_BULLET_DELTA_ANGLE 36    // 发射一发弹丸拨盘转动的距离,由机械设计图纸给出
-#define REDUCTION_RATIO_LOADER 36.0f // 2006拨盘电机的减速比,英雄需要修改为3508的19.0f
-#define NUM_PER_CIRCLE 10            // 拨盘一圈的装载量
+#define FEEDER_ROTOR_SPEED_DEG_S 30000.0f // 拨弹轮转子目标角速度，deg/s；同步独立拨弹轮工程
+#define FEEDER_SPEED_KP 7.5f             // 电流指令/(转子 deg/s)
+#define FEEDER_CURRENT_LIMIT_A 10.0f     // C610 闭环电流上限，A；1000指令=1 A
+#define ONE_BULLET_DELTA_ANGLE 36    // 发射一发弹丸拨弹盘转动的距离,由机械设计图纸给出
+#define REDUCTION_RATIO_LOADER 36.0f // 2006拨弹盘电机的减速比;若改用M3508等电机需按实际减速比修改
+#define NUM_PER_CIRCLE 10            // 拨弹盘一圈的载弹量
 // 机器人底盘修改的参数,单位为mm(毫米)
 #define WHEEL_BASE 350              // 纵向轴距(前进后退方向)
 #define TRACK_WIDTH 300             // 横向轮距(左右平移方向)
@@ -84,7 +87,7 @@ typedef enum
 typedef enum
 {
     CHASSIS_ZERO_FORCE = 0,    // 电流零输入
-    CHASSIS_ROTATE,            // 小陀螺模式
+    CHASSIS_ROTATE,            // 原地旋转模式
     CHASSIS_NO_FOLLOW,         // 不跟随，允许全向平移
     CHASSIS_FOLLOW_GIMBAL_YAW, // 跟随模式，底盘叠加角度环控制
 } chassis_mode_e;
@@ -93,7 +96,7 @@ typedef enum
 typedef enum
 {
     GIMBAL_ZERO_FORCE = 0, // 电流零输入
-    GIMBAL_FREE_MODE,      // 保留原模式值，当前实现与GYRO模式一样使用IMU反馈
+    GIMBAL_FREE_MODE,      // 保留FREE模式枚举值，当前实现与GYRO模式一样使用IMU反馈
     GIMBAL_GYRO_MODE,      // IMU角度和角速度反馈，位置/速度串级控制
 } gimbal_mode_e;
 
@@ -160,6 +163,7 @@ typedef struct
     float pitch;
     float chassis_rotate_wz;
     gimbal_mode_e gimbal_mode;
+    float rc_ref_ramp_ms;                      // 遥控 Yaw/Pitch 目标线性插值时长，ms；0 为直接给定
 } Gimbal_Ctrl_Cmd_s;
 
 // cmd发布的发射控制数据,由shoot订阅
@@ -190,7 +194,7 @@ typedef struct
     float real_vy;
     float real_wz;
 
-    uint8_t rest_heat;           // 剩余枪口热量
+    uint8_t rest_heat;           // 剩余发射热量
     Bullet_Speed_e bullet_speed; // 弹速限制
     Enemy_Color_e enemy_color;   // 0 for blue, 1 for red
 

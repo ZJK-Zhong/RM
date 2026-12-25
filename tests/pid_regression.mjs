@@ -150,6 +150,7 @@ function stopGuard(path, name) {
     ++end;
   } while (depth);
   let block = body.slice(guard, end)
+    .replace(/DJIMotorDOBResetState\(&motor->dob\);/, 'motor.dob.initialized = 0;')
     .replace(/memset\(sender_assignment\[motor->sender_group\]\.tx_buff \+ 2 \* motor->message_num, 0, sizeof\(uint16_t\)\);/,
       'sender_assignment[motor.sender_group].tx_buff.fill(0, 2 * motor.message_num, 2 * motor.message_num + 2);')
     .replace(/continue;/g, 'return true;');
@@ -167,11 +168,12 @@ for (const [name, path, fn] of [
     for (const p of Object.values(controller)) { p.Iout = 12; p.Output = 20; }
     const frames = [{ tx_buff: new Uint8Array(8).fill(255) }];
     const torque = [12], power = [30], output = [20];
-    const motor = { stop_flag: 0, sender_group: 0, message_num: 1 };
+    const motor = { stop_flag: 0, sender_group: 0, message_num: 1, dob: { initialized: 1 } };
     for (let n = 0; n < 20; ++n) {
       timeMs += 1000;
       assert.equal(guard(motor, controller, frames, torque, power, output, 0, api.PIDReset, 0), true);
       for (const p of Object.values(controller)) { near(p.Iout, 0); near(p.Output, 0); }
+      if (fn === 'DJIMotorControl') assert.equal(motor.dob.initialized, 0);
     }
     if (fn === 'DJIMotorControl') {
       assert.deepEqual([...frames[0].tx_buff], [255, 255, 0, 0, 255, 255, 255, 255]);

@@ -9,7 +9,8 @@
  * 正式控制链（两轴均为 GM6020 电流模式）：
  * 命令角度(°) -> 驱动按 motor_reverse_flag 取负 -> 位置 PID
  * -> 目标角速度(rad/s) -> 速度 PID -> 电流原始指令。
- * Pitch 在速度 PID 后叠加重力前馈；最终总指令由驱动限制在 ±16384。
+ * Yaw DOB 当前关闭，启用时在速度 PID 后叠加限幅补偿；Pitch 在速度 PID 后叠加重力前馈。
+ * 最终总指令由驱动限制在 ±16384。
  * IMU 安装转换及 Yaw/Pitch 角速度低通在 modules/imu/ins_task.c 中完成。
  * 本文件只连接目标、反馈和前馈；实际 PID 运算和 CAN 打包在 dji_motor.c。
  * 主控只开启位置环和速度环，GM6020 内部自行执行电流控制。
@@ -29,6 +30,13 @@ static volatile float pitch_gravity_ff_target = -4000.0f;                       
 static float pitch_gravity_ff = 0.0f;                                                           // 实际供驱动读取的前馈；无力时为0
 static const float pitch_gravity_ff_limit = 4000.0f;                                            // 只限制前馈自身幅值，不是PID限幅
 
+// Yaw DOB 初版参数。惯量按用户提供的整轴估计值，GM6020 力矩常数先用名义值，需实机验证。
+static const float yaw_dob_inertia_kg_m2 = 0.065f;
+static const float yaw_dob_torque_constant_nm_per_amp = 1.0f;
+static const float yaw_dob_q_cutoff_hz = 5.0f;
+static const float yaw_dob_compensation_limit_cmd = 1000.0f;
+static const float yaw_dob_compensation_gain = 0.5f;
+
 // 向其他模块提供同一份实时 IMU 数据，不在此复制或重新解算姿态。
 attitude_t *get_IMU_data(void)
 {
@@ -44,7 +52,7 @@ void GimbalInit(void)
      * 位置环：角度误差(°) -> 目标角速度(rad/s)；速度环：速度误差(rad/s) -> 电流指令。
      * P 是当前误差的比例修正；I 累积持续误差；D 用于误差变化的修正（当前均为0）。
      * 积分采用 Ki*Err*dt；IntegralLimit 限 Iout，MaxOut 限 P+I+D 的总输出。
-     * Improve 保留原配置。当前 controller.c 仅调用了其中的积分限幅/抗饱和处理；
+     * Improve 保留现有配置。当前 controller.c 仅调用了其中的积分限幅/抗饱和处理；
      * 微分先行调用仍被注释，不能仅凭 PID_Derivative_On_Measurement 标志认定已启用。
      */
 
@@ -56,7 +64,7 @@ void GimbalInit(void)
         },
         .controller_param_init_config = {
             .angle_PID = {
-                .Kp = 0.18f,                                                                    // 每1°角度误差产生0.18rad/s的比例速度目标
+                .Kp = 0.28f,                                                                    // 每1°角度误差产生0.28rad/s的比例速度目标
                 .Ki = 0,                                                                        // 位置环不累积积分
                 .Kd = 0,                                                                        // 位置环不使用微分
                 .DeadBand = 0,                                                                  // 保留原值；公共PID的死区判断当前未启用
@@ -65,11 +73,11 @@ void GimbalInit(void)
                 .MaxOut = 6.2831853f,                                                           // rad/s，±60 rpm
             },
             .speed_PID = {
-                .Kp = 8000.0f,                                                                  // 角速度误差的比例修正
-                .Ki = 140000.0f,                                                                // 速度误差经dt累积，修正持续的速度偏差
+                .Kp = 30000.0f,                                                                  // 角速度误差的比例修正
+                .Ki = 48000.0f,                                                                // 速度误差经dt累积，修正持续的速度偏差
                 .Kd = 0,                                                                        // 速度环不使用微分
                 .Improve = PID_Integral_Limit | PID_Derivative_On_Measurement,
-                .IntegralLimit = 10000,                                                         // Iout限制为±10000个电流指令单位
+                .IntegralLimit = 800,                                                           // 速度积分输出限幅为±800个电流指令单位
                 .MaxOut = GM6020_CURRENT_MAX_CMD,                                               // PID总输出±16384，对应给定±3A
             },
             .other_angle_feedback_ptr = &gimba_IMU_data->YawTotalAngle,                         // IMU累计角度(°)，跨圈连续
@@ -95,19 +103,19 @@ void GimbalInit(void)
         },
         .controller_param_init_config = {
             .angle_PID = {
-                .Kp = 0.35f,                                                                    // 每1°角度误差产生0.35rad/s的比例速度目标
-                .Ki = 0.5f,                                                                     // 对持续角度偏差累积修正，输出单位仍是rad/s
+                .Kp = 0.7f,                                                                     // 每1°角度误差产生0.7rad/s的比例速度目标
+                .Ki = 0.0f,  //0.5                                                                   // 对持续角度偏差累积修正，输出单位仍是rad/s
                 .Kd = 0,                                                                        // 位置环不使用微分
                 .Improve = PID_Integral_Limit | PID_Derivative_On_Measurement,
                 .IntegralLimit = 0.5f,                                                          // 位置积分输出：rad/s
                 .MaxOut = 6.0f,                                                                 // 目标角速度：rad/s
             },
             .speed_PID = {
-                .Kp = 3500,                                                                     // 对比目标速度和滤波后的实际速度，给出比例电流修正
-                .Ki = 90000,                                                                    // 累积速度误差，配合固定前馈补足负载变化
+                .Kp = 4000,                                                                     // 对比目标速度和滤波后的实际速度，给出比例电流修正
+                .Ki = 7000,                                                                    // 累积速度误差，配合固定前馈补足负载变化
                 .Kd = 0,                                                                        // 速度环不使用微分
                 .Improve = PID_Integral_Limit | PID_Derivative_On_Measurement,
-                .IntegralLimit = 10000,                                                         // 速度积分输出±10000个电流指令单位
+                .IntegralLimit = 2000,                                                          // 速度积分输出限幅为±2000个电流指令单位
                 .MaxOut = GM6020_CURRENT_MAX_CMD,                                               // 此处限PID输出，驱动还会限叠加前馈后的总值
             },
             .other_angle_feedback_ptr = &gimba_IMU_data->Pitch,                                 // IMU俯仰角(°)，当前抬头为负
@@ -128,6 +136,13 @@ void GimbalInit(void)
     };
 
     yaw_motor = DJIMotorInit(&yaw_config);                                                      // 驱动复制配置、初始化各PID，并注册CAN反馈回调；局部配置退出函数后不再使用。
+    DJIMotorDOBInit(yaw_motor,
+                    yaw_dob_inertia_kg_m2,
+                    yaw_dob_torque_constant_nm_per_amp,
+                    yaw_dob_q_cutoff_hz,
+                    yaw_dob_compensation_limit_cmd,
+                    yaw_dob_compensation_gain);
+    yaw_motor->dob.enabled = 0; // 暂不启用 DOB，保留参数供后续调试。
     pitch_motor = DJIMotorInit(&pitch_config);
 
     gimbal_pub = PubRegister("gimbal_feed", sizeof(Gimbal_Upload_Data_s));                      // 这里注册通道，真正收发在GimbalTask中进行，名称要和robot_cmd.c一致。
@@ -152,6 +167,10 @@ static void PitchGravityFeedforwardUpdate(uint8_t enabled)
 /* GYRO/FREE模式共用：使能电机，选择IMU反馈，将两轴角度目标交给电机驱动。 */
 static void GimbalApplyReferences(void)
 {
+    // 零力期间可能转过多圈。恢复遥控时从当前角度起步，避免插值经过停机前的旧目标。
+    if (yaw_motor->stop_flag == MOTOR_STOP && gimbal_cmd_recv.rc_ref_ramp_ms > 0.0f)
+        DJIMotorSetRef(yaw_motor, -gimba_IMU_data->YawTotalAngle);
+
     DJIMotorEnable(yaw_motor);
     DJIMotorEnable(pitch_motor);
     DJIMotorChangeFeed(yaw_motor, ANGLE_LOOP, OTHER_FEED);                                      // 这里只选反馈来源，不重新初始化PID，也不改变已调好的串级配置。
@@ -159,9 +178,17 @@ static void GimbalApplyReferences(void)
     DJIMotorChangeFeed(pitch_motor, ANGLE_LOOP, OTHER_FEED);
     DJIMotorChangeFeed(pitch_motor, SPEED_LOOP, OTHER_FEED);
 
-    // SetRef只存目标，不在这里执行PID。驱动再将命令取负得到angle_PID.Ref。
-    DJIMotorSetRef(yaw_motor, gimbal_cmd_recv.yaw);                                             // 例如Pitch命令+10° -> PID目标-10° -> 实际抬头；不要在这里重复取负。
-    DJIMotorSetRef(pitch_motor, gimbal_cmd_recv.pitch);
+    // 遥控目标由电机任务逐毫秒插值，再由驱动统一取负得到 angle_PID.Ref。
+    if (gimbal_cmd_recv.rc_ref_ramp_ms > 0.0f)
+    {
+        DJIMotorSetRefInterpolated(yaw_motor, gimbal_cmd_recv.yaw, gimbal_cmd_recv.rc_ref_ramp_ms);
+        DJIMotorSetRefInterpolated(pitch_motor, gimbal_cmd_recv.pitch, gimbal_cmd_recv.rc_ref_ramp_ms);
+    }
+    else
+    {
+        DJIMotorSetRef(yaw_motor, gimbal_cmd_recv.yaw);
+        DJIMotorSetRef(pitch_motor, gimbal_cmd_recv.pitch);
+    }
 }
 
 /* RobotTask周期调用：接收命令 -> 按模式设置前馈和电机 -> 发布当前反馈。 */
@@ -185,7 +212,7 @@ void GimbalTask(void)
         break;
 
     default:
-        PitchGravityFeedforwardUpdate(0);                                                       // 沿用原有未知模式处理：清除 Pitch 前馈，电机使能/目标保持原状态。
+        PitchGravityFeedforwardUpdate(0);                                                       // 未知模式处理：清除 Pitch 前馈，电机使能/目标保持当前状态。
         break;
     }
 

@@ -22,9 +22,12 @@ static DaemonInstance *rc_daemon_instance;
  */
 static void RectifyRCjoystick()
 {
+    int16_t *channels[] = {&rc_ctrl[TEMP].rc.rocker_l_, &rc_ctrl[TEMP].rc.rocker_l1,
+                           &rc_ctrl[TEMP].rc.rocker_r_, &rc_ctrl[TEMP].rc.rocker_r1,
+                           &rc_ctrl[TEMP].rc.dial};
     for (uint8_t i = 0; i < 5; ++i)
-        if (abs(*(&rc_ctrl[TEMP].rc.rocker_l_ + i)) > 660)
-            *(&rc_ctrl[TEMP].rc.rocker_l_ + i) = 0;
+        if (abs(*channels[i]) > 660)
+            *channels[i] = 0;
 }
 
 /**

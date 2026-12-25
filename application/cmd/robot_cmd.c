@@ -22,8 +22,8 @@
 #define PTICH_HORIZON_ANGLE (PITCH_HORIZON_ECD * ECD_ANGLE_COEF_DJI) // pitch水平时电机的角度,0-360
 
 
-#define PITCH_MIN   (-5.0f)
-#define PITCH_MAX   (20.0f)
+#define PITCH_MIN   (-20.0f)  // Pitch命令角度下限，单位°
+#define PITCH_MAX   (10.0f)   // Pitch命令角度上限，单位°
 #define PITCH_STEP  (0.15f)   // 每周期变化量，决定速度    0.35
 
 
@@ -39,7 +39,7 @@ static Subscriber_t *chassis_feed_sub; // 底盘反馈信息订阅者
 #endif                                 // ONE_BOARD
 
 static Chassis_Ctrl_Cmd_s chassis_cmd_send;      // 发送给底盘应用的信息,包括控制信息和UI绘制相关
-static Chassis_Upload_Data_s chassis_fetch_data; // 从底盘应用接收的反馈信息信息,底盘功率枪口热量与底盘运动状态等
+static Chassis_Upload_Data_s chassis_fetch_data; // 从底盘应用接收的反馈信息信息,底盘功率发射热量与底盘运动状态等
    
 static RC_ctrl_t *rc_data;              // 遥控器数据,初始化时返回
 static Vision_Recv_s *vision_recv_data; // 视觉接收数据指针,初始化时返回
@@ -288,7 +288,8 @@ static void sentry_patrol(float init_pitch, float init_yaw)
         is_init = 1;
     }
 
-    pitch_target += pitch_dir * PITCH_STEP;
+    // pitch_target += pitch_dir * PITCH_STEP;
+    pitch_target=0;
     if (pitch_target >= PITCH_MAX)
     {
         pitch_target = PITCH_MAX;
@@ -299,10 +300,11 @@ static void sentry_patrol(float init_pitch, float init_yaw)
         pitch_target = PITCH_MIN;
         pitch_dir = 1;
     }
-    if(refer_CMD_data->GameRobotState.current_HP!=0)
-    {
-        yaw_target+=0.4f;
-    }
+    // if(refer_CMD_data->GameRobotState.current_HP!=0)
+    // {
+    //     yaw_target+=0.4f;
+    // }
+    yaw_target=0.0f;
     gimbal_cmd_send.pitch = pitch_target;
     gimbal_cmd_send.yaw = yaw_target;
 
@@ -399,6 +401,7 @@ static void reset_control_outputs(void)
     chassis_cmd_send.chassis_spin_speed = 0.0f;
 
     gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
+    gimbal_cmd_send.rc_ref_ramp_ms = 0.0f;      // 视觉、无力等路径默认不做遥控目标插值
 
     // 仅遥控云台模式在等待反馈或急停期间，发射电机也保持真正无力。
     shoot_cmd_send.shoot_mode = current_control_mode == ROBOT_CONTROL_MODE_GIMBAL_RC
@@ -485,7 +488,7 @@ static void robot_mode_transition(RobotControlMode_e next_mode)
 /**
  * @brief 视觉命令离线时设置云台保持和底盘停止命令
  *
- * @param chassis_coordinate_mode 底盘坐标变换模式，比赛模式使用1，其他模式使用2
+ * @param chassis_coordinate_mode 底盘坐标变换模式，自动发射模式使用1，其他模式使用2
  */
 static void vision_off_deal(uint8_t chassis_coordinate_mode)
 {
@@ -515,20 +518,21 @@ static void vision_off_deal(uint8_t chassis_coordinate_mode)
 
 /***************************************************************************************************/
 /**
- * @brief 根据遥控器左摇杆更新云台目标角度，pitch限幅为正负25度
+ * @brief 根据遥控器左摇杆更新云台目标角度，pitch限幅为-20°至+10°
  */
 static void UpdateRCGimbalInput(void)
 {
     gimbal_cmd_send.yaw += 0.0008f * (float)rc_data[TEMP].rc.rocker_l_;
     gimbal_cmd_send.pitch += 0.002f * (float)rc_data[TEMP].rc.rocker_l1; //1
+    gimbal_cmd_send.rc_ref_ramp_ms = 5.0f;      // 保留两轴原增量，电机任务每 1 ms 按实际经过时间线性插值
 
-    if (gimbal_cmd_send.pitch >= 25.0f)
+    if (gimbal_cmd_send.pitch >= PITCH_MAX)
     {
-        gimbal_cmd_send.pitch = 25.0f;
+        gimbal_cmd_send.pitch = PITCH_MAX;
     }
-    if (gimbal_cmd_send.pitch <= -25.0f)
+    if (gimbal_cmd_send.pitch <= PITCH_MIN)
     {
-        gimbal_cmd_send.pitch = -25.0f;
+        gimbal_cmd_send.pitch = PITCH_MIN;
     }
 }
 
@@ -553,10 +557,10 @@ static void UpdateVisionGimbal(float pitch_max, float pitch_min)
     //云台
     if (vision_recv_data->cmd.data.tracking.tracking == 1)
     {
-        float vision_yaw = -(vision_recv_data->cmd.data.gimbal.yaw * 180.0f / 3.14515926f + 0.65f); //-right
+        float vision_yaw = -(vision_recv_data->cmd.data.gimbal.yaw * 180.0f / 3.14515926f); //-right
         //对角度进行处理,保证连续性,适应反馈角度的计圈方式
         Sentry_Init_Yaw = gimbal_cmd_send.yaw = yaw_angle_deal(vision_yaw, -gimbal_fetch_data.gimbal_imu_data.YawTotalAngle);
-        Sentry_Init_Pitch = gimbal_cmd_send.pitch = -(vision_recv_data->cmd.data.gimbal.pitch * 180.0f / 3.14515926f - 16.5f); //-up16.5 degrees compensation
+        Sentry_Init_Pitch = gimbal_cmd_send.pitch = -(vision_recv_data->cmd.data.gimbal.pitch * 180.0f / 3.14515926f); //
         is_init = 0; // 确保丢失目标后，巡查模式能以最后记录的追踪位置为中心重新开始
     }
     else
@@ -611,9 +615,9 @@ static void UpdateVisionShooter(void)
 
 
 /***************************************************************************************************/
-//-----------比赛模式------------//
+//-----------自动发射模式------------//
 /**
- * @brief 运行比赛模式，使用视觉控制导航、云台和发射机构
+ * @brief 运行自动发射模式，使用视觉控制导航、云台和发射机构
  *
  * @param vision_cmd_online 视觉命令在线标志，非零表示在线
  */
@@ -626,14 +630,16 @@ static void RunCompetitionMode(uint8_t vision_cmd_online)
     }
 
     //设置模式
-    shoot_cmd_send.shoot_mode = SHOOT_ON;
+    // shoot_cmd_send.shoot_mode = SHOOT_ON;
+    shoot_cmd_send.shoot_mode = SHOOT_OFF;
     chassis_cmd_send.chassis_mode = CHASSIS_ROTATE;
     chassis_cmd_send.mode = 1; //导航模式
     gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
-    shoot_cmd_send.load_mode = LOAD_STOP;
+    // shoot_cmd_send.load_mode = LOAD_STOP;
 
-    UpdateVisionGimbal(25.0f, -35.0f);
-
+    // UpdateVisionGimbal(PITCH_MAX, PITCH_MIN);
+    gimbal_cmd_send.pitch = -20.0f;
+    gimbal_cmd_send.yaw = 0.0f;
     //底盘
     chassis_cmd_send.vy = 1400.0f * (float)vision_recv_data->cmd.data.speed_vector.vy;    //1300
     chassis_cmd_send.vx = -1400.0f * (float)vision_recv_data->cmd.data.speed_vector.vx;
@@ -642,12 +648,12 @@ static void RunCompetitionMode(uint8_t vision_cmd_online)
 
     // chassis_cmd_send.chassis_spin_speed = 10.0f;
 
-    UpdateVisionShooter();
+    // UpdateVisionShooter();
 }
 
-//-----------云台打弹模式------------//
+//-----------云台发射模式------------//
 /**
- * @brief 运行云台打弹模式，控制底盘定速旋转并根据视觉命令瞄准发射
+ * @brief 左上右上：底盘零力，上位机控制云台、摩擦轮和拨弹轮
  *
  * @param vision_cmd_online 视觉命令在线标志，非零表示在线
  */
@@ -659,14 +665,12 @@ static void RunGimbalFireMode(uint8_t vision_cmd_online)
         return;
     }
 
-    shoot_cmd_send.shoot_mode = SHOOT_ON;
-    chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;  //CHASSIS_ROTATE
+    shoot_cmd_send.shoot_mode = SHOOT_ON; // 双上模式允许上位机控制云台和发射机构
+    chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;
     chassis_cmd_send.mode = 2;
     gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
-    shoot_cmd_send.load_mode = LOAD_STOP;
 
-    UpdateVisionGimbal(35.0f, -35.0f);
-    // chassis_cmd_send.chassis_spin_speed = 10.0f;
+    UpdateVisionGimbal(PITCH_MAX, PITCH_MIN);
     UpdateVisionShooter();
 }
 
@@ -675,7 +679,7 @@ static void RunGimbalRCMode(void)
 {
     gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
     chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;
-    shoot_cmd_send.shoot_mode = SHOOT_ZERO_FORCE;
+    shoot_cmd_send.shoot_mode = SHOOT_OFF; // 切换到遥控云台时，摩擦轮由 PID 制动到零速
     shoot_cmd_send.friction_mode = FRICTION_OFF;
     shoot_cmd_send.load_mode = LOAD_STOP;
     UpdateRCGimbalInput();
@@ -694,16 +698,16 @@ static void RunMoveMode(void)
     UpdateRCInput();
 }
 
-//-----------小陀螺模式------------//
+//-----------原地旋转模式------------//
 /**
- * @brief 运行小陀螺模式，底盘定速旋转并响应遥控器移动输入
+ * @brief 遥控原地旋转，底盘按相对角度变速旋转并响应平移输入
  */
 static void RunSpinMode(void)
 {
     gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
     chassis_cmd_send.chassis_mode = CHASSIS_ROTATE;
     shoot_cmd_send.shoot_mode = SHOOT_OFF;
-    chassis_cmd_send.chassis_spin_speed = 14.0f / 3.0f;
+    chassis_cmd_send.chassis_spin_speed = 14.0f / 3.0f; // 峰值，慢转比例和角度在 chassis.c 中设置
     chassis_cmd_send.mode = 2;
     UpdateRCInput();
 }
@@ -723,9 +727,9 @@ static void RunFrictionOnlyMode(void)
     UpdateRCInput();
 }
 
-//-----------打弹模式------------//
+//-----------发射模式------------//
 /**
- * @brief 运行遥控器打弹模式，开启摩擦轮和拨弹轮连续发射
+ * @brief 运行遥控器发射模式，开启摩擦轮和拨弹轮连续发射
  */
 static void RunFireMode(void)
 {
@@ -765,16 +769,16 @@ static void RunRobotControlMode(RobotControlMode_e mode, uint8_t vision_cmd_onli
         RunCompetitionMode(vision_cmd_online);    //比赛上场模式
         break;
     case ROBOT_CONTROL_MODE_GIMBAL_FIRE:
-        RunGimbalFireMode(vision_cmd_online);   //单视觉调试模式
+        RunGimbalFireMode(vision_cmd_online);   // 视觉云台发射模式
         break;
     case ROBOT_CONTROL_MODE_GIMBAL_RC:
-        RunGimbalRCMode();                     //仅遥控yaw/pitch，其余电机无力
+        RunGimbalRCMode();                     // 遥控 yaw/pitch，摩擦轮零速制动，拨弹轮无力
         break;
     case ROBOT_CONTROL_MODE_MOVE:
         RunMoveMode();                        //遥控器移动模式
         break;
     case ROBOT_CONTROL_MODE_SPIN:
-        RunSpinMode();                       //遥控器小陀螺模式
+        RunSpinMode();                       //遥控器原地旋转模式
         break;
     case ROBOT_CONTROL_MODE_FRICTION_ONLY:
         RunFrictionOnlyMode();                //摩擦轮单开模式

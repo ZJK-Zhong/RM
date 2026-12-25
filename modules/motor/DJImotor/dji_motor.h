@@ -23,6 +23,7 @@
 
 #define DJI_MOTOR_CNT 12
 #define GM6020_CURRENT_MAX_CMD 16384 // 手册：±16384 对应转矩电流 ±3 A
+#define GM6020_CURRENT_MAX_AMP 3.0f
 
 /* 滤波系数设置为1的时候即关闭滤波 */
 #define SPEED_SMOOTH_COEF 0.85f      // 最好大于0.85
@@ -43,6 +44,23 @@ typedef struct
     int32_t total_round; // 总圈数,注意方向
 } DJI_Motor_Measure_s;
 
+/* 基于刚体转动模型的扰动观测器，仅用于 GM6020 电流控制速度环。 */
+typedef struct
+{
+    uint8_t enabled;
+    uint8_t initialized;
+    float inertia_kg_m2;                 // 输出轴等效转动惯量
+    float torque_per_command_nm;         // 每个电流指令计数对应的名义力矩
+    float q_cutoff_hz;                   // DOB 一阶 Q 滤波器截止频率
+    float compensation_limit_command;    // DOB 补偿指令限幅
+    float compensation_gain;             // DOB 补偿比例，0..1
+    float q_command_torque_nm;           // Q 滤波后的实际电机力矩指令
+    float q_speed_rad_s;                 // Q 滤波后的速度反馈
+    float previous_applied_command;      // 上一拍实际发送指令，控制坐标系
+    float disturbance_torque_nm;         // 估计的阻力矩
+    float compensation_command;          // 实际 DOB 补偿指令，便于在线观察
+} Motor_DOB_s;
+
 /**
  * @brief DJI intelligent motor typedef
  *
@@ -52,6 +70,7 @@ typedef struct
     DJI_Motor_Measure_s measure;            // 电机测量值
     Motor_Control_Setting_s motor_settings; // 电机设置
     Motor_Controller_s motor_controller;    // 电机控制器
+    Motor_DOB_s dob;                        // 可选扰动观测器状态
 
     CANInstance *motor_can_instance; // 电机CAN实例
     // 分组发送设置
@@ -64,6 +83,10 @@ typedef struct
     DaemonInstance* daemon;
     uint32_t feed_cnt;
     float dt;
+    float ref_ramp_start;         // 插值段起点，与pid_ref同单位；Pitch为命令角度(°)，尚未方向取反
+    uint32_t ref_ramp_start_ms;   // 插值段开始的系统毫秒计数，可跨uint32回绕
+    float ref_ramp_duration_ms;   // 插值段时长，ms；旧命令完成后保持终点，不继续外推
+    uint8_t ref_ramp_active;      // 仅显式调用插值接口时启用
 } DJIMotorInstance;
 
 /**
@@ -85,6 +108,18 @@ typedef struct
 DJIMotorInstance *DJIMotorInit(Motor_Init_Config_s *config);
 
 /**
+ * @brief 为 GM6020 电流控制速度环配置基于转动惯量的扰动观测器。
+ *        torque_constant_nm_per_amp 使用输出轴等效力矩常数，GM6020 电流指令按 ±3 A 映射。
+ *        OTHER_FEED 速度反馈须为 rad/s，MOTOR_FEED 的 °/s 在 DOB 入口换算。
+ */
+void DJIMotorDOBInit(DJIMotorInstance *motor,
+                     float inertia_kg_m2,
+                     float torque_constant_nm_per_amp,
+                     float q_cutoff_hz,
+                     float compensation_limit_command,
+                     float compensation_gain);
+
+/**
  * @brief 被application层的应用调用,给电机设定参考值.
  *        对于应用,可以将电机视为传递函数为1的设备,不需要关心底层的闭环
  *
@@ -94,7 +129,13 @@ DJIMotorInstance *DJIMotorInit(Motor_Init_Config_s *config);
 void DJIMotorSetRef(DJIMotorInstance *motor, float ref);
 
 /**
- * @brief 切换反馈的目标来源,如将角速度和角度的来源换为IMU(小陀螺模式常用)
+ * @brief 将新目标在duration_ms毫秒内线性连接；电机任务按实际经过时间取值。
+ *        仅调用方显式启用，普通SetRef立即取消插值；不修改PID或追加速度前馈。
+ */
+void DJIMotorSetRefInterpolated(DJIMotorInstance *motor, float ref, float duration_ms);
+
+/**
+ * @brief 切换反馈的目标来源,如将角速度和角度的来源换为IMU(原地旋转模式常用)
  *
  * @param motor 要切换反馈数据来源的电机
  * @param loop  要切换反馈数据来源的控制闭环

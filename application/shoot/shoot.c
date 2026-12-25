@@ -8,7 +8,7 @@
 #include "general_def.h"
 
 /* 对于双发射机构的机器人,将下面的数据封装成结构体即可,生成两份shoot应用实例 */
-static DJIMotorInstance *friction_l, *friction_r, *loader; // 拨盘电机
+static DJIMotorInstance *friction_l, *friction_r, *loader; // 拨弹盘电机
 // static servo_instance *lid; 需要增加弹舱盖
 
 #define MAX_CURRENT    13000.0f // 拨蛋轮的最大电流,单位为mA,用于堵蛋,需要实测后填入
@@ -75,7 +75,7 @@ void ShootInit()
 
     refer_shoot_data = GetRefereeInfo();
 
-    // 拨盘电机
+    // 拨弹盘电机
     Motor_Init_Config_s loader_config = {
         .can_init_config = {
             .can_handle = &hcan2,
@@ -83,19 +83,19 @@ void ShootInit()
         },
         .controller_param_init_config = {
             .angle_PID = {
-                // 如果启用位置环来控制发弹,需要较大的I值保证输出力矩的线性度否则出现接近拨出的力矩大幅下降
+                // 如果启用位置环来控制发射,需要较大的I值保证输出力矩的线性度否则出现接近拨出的力矩大幅下降
                 .Kp = 0, // 10
                 .Ki = 0,
                 .Kd = 0,
                 .MaxOut = 200,
             },
             .speed_PID = {
-                .Kp = 2.8f, // 10
+                .Kp = FEEDER_SPEED_KP, // 与独立拨弹轮工程一致
                 .Ki = 0, // 1
                 .Kd = 0,
                 .Improve = PID_Integral_Limit,
                 .IntegralLimit = 5000,
-                .MaxOut = 20000,
+                .MaxOut = FEEDER_CURRENT_LIMIT_A * 1000.0f, // ±10000 对应 C610 ±10 A
             },
             .current_PID = {
                 .Kp = 0, // 0.7
@@ -108,12 +108,12 @@ void ShootInit()
         },
         .controller_setting_init_config = {
             .angle_feedback_source = MOTOR_FEED, .speed_feedback_source = MOTOR_FEED,
-            .outer_loop_type = SPEED_LOOP, // 初始化成SPEED_LOOP,让拨盘停在原地,防止拨盘上电时乱转
+            .outer_loop_type = SPEED_LOOP, // 初始化成SPEED_LOOP,让拨弹盘停在原地,防止拨弹盘上电时乱转
             .close_loop_type = SPEED_LOOP,
             //.close_loop_type = CURRENT_LOOP | SPEED_LOOP,
-            .motor_reverse_flag = MOTOR_DIRECTION_NORMAL, // 注意方向设置为拨盘的拨出的击发方向
+            .motor_reverse_flag = MOTOR_DIRECTION_NORMAL, // 注意方向设置为拨弹盘的拨出的击发方向
         },
-        .motor_type = M2006 // 英雄使用m3508
+        .motor_type = M2006 // 当前哨兵拨弹盘使用M2006;若改用M3508需同步修改电机类型和参数
     };
     loader = DJIMotorInit(&loader_config);
 
@@ -163,19 +163,18 @@ void ShootTask()
         {
             DJIMotorEnable(friction_l);
             DJIMotorEnable(friction_r);
-            DJIMotorSetRef(friction_l,30000.0f);    //33500
-            DJIMotorSetRef(friction_r,30000.0f);
+            DJIMotorSetRef(friction_l,36000.0f);    //33500
+            DJIMotorSetRef(friction_r,36000.0f);
             target=18000.0f;
         }
         if(shoot_cmd_recv.friction_mode==FRICTION_OFF)
         {
-            // DJIMotorEnable(friction_l);
-            // DJIMotorEnable(friction_r);           
-            // DJIMotorSetRef(friction_l,0.0f);
-            // DJIMotorSetRef(friction_r,0.0f);
-            // target=0.0f;
-            DJIMotorStop(friction_l);
-            DJIMotorStop(friction_r);
+            // 普通停转保留速度闭环，用反向电流制动到零速。
+            DJIMotorEnable(friction_l);
+            DJIMotorEnable(friction_r);
+            DJIMotorSetRef(friction_l,0.0f);
+            DJIMotorSetRef(friction_r,0.0f);
+            target=0.0f;
         }
         if(shoot_cmd_recv.load_mode==LOAD_STOP)
         {
@@ -189,12 +188,12 @@ void ShootTask()
                 if(loader->measure.real_current>MAX_CURRENT)
                 {
                     DJIMotorEnable(loader);
-                    DJIMotorSetRef(loader,-10000);
+                    DJIMotorSetRef(loader, -FEEDER_ROTOR_SPEED_DEG_S);
                 } 
                 else
                 {
                     DJIMotorEnable(loader);
-                    DJIMotorSetRef(loader,10000);
+                    DJIMotorSetRef(loader, FEEDER_ROTOR_SPEED_DEG_S);
                 }
             // }
             // else
@@ -228,20 +227,20 @@ void ShootTask()
     //     DJIMotorEnable(loader);
     // }
     // 如果上一次触发单发或3发指令的时间加上不应期仍然大于当前时间(尚未休眠完毕),直接返回即可
-    // 单发模式主要提供给能量机关激活使用(以及英雄的射击大部分处于单发)
+    // 单发模式用于逐球定点发射,便于控制出球节奏和落点
     // if (hibernate_time + dead_time > DWT_GetTimeline_ms())
     //     return;
 
-    // 若不在休眠状态,根据robotCMD传来的控制模式进行拨盘电机参考值设定和模式切换
+    // 若不在休眠状态,根据robotCMD传来的控制模式进行拨弹盘电机参考值设定和模式切换
     // switch (shoot_cmd_recv.load_mode)
     // {
-    // // 停止拨盘
+    // // 停止拨弹盘
     // case LOAD_STOP:
     //     DJIMotorOuterLoop(loader, SPEED_LOOP); // 切换到速度环
     //     DJIMotorSetRef(loader, 0);             // 同时设定参考值为0,这样停止的速度最快
     //     break;
     // // 单发模式,根据鼠标按下的时间,触发一次之后需要进入不响应输入的状态(否则按下的时间内可能多次进入,导致多次发射)
-    // case LOAD_1_BULLET:                                                                     // 激活能量机关/干扰对方用,英雄用.
+    // case LOAD_1_BULLET:                                                                     // 单球发射模式,每次只送入并发出一个弹丸
     //     DJIMotorOuterLoop(loader, ANGLE_LOOP);                                              // 切换到角度环
     //     DJIMotorSetRef(loader, loader->measure.total_angle + ONE_BULLET_DELTA_ANGLE); // 控制量增加一发弹丸的角度
     //     hibernate_time = DWT_GetTimeline_ms();                                              // 记录触发指令的时间
@@ -258,9 +257,9 @@ void ShootTask()
     // case LOAD_BURSTFIRE:
     //     DJIMotorOuterLoop(loader, SPEED_LOOP);
     //     DJIMotorSetRef(loader, shoot_cmd_recv.shoot_rate * 360 * REDUCTION_RATIO_LOADER / 8);
-    //     // x颗/秒换算成速度: 已知一圈的载弹量,由此计算出1s需要转的角度,注意换算角速度(DJIMotor的速度单位是angle per second)
+    //     // x颗/秒换算成速度: 已知一圈的载球量,由此计算出1s需要转的角度,注意换算角速度(DJIMotor的速度单位是angle per second)
     //     break;
-    // // 拨盘反转,对速度闭环,后续增加卡弹检测(通过裁判系统剩余热量反馈和电机电流)
+    // // 拨弹盘反转,对速度闭环,后续增加卡弹检测(通过裁判系统剩余热量反馈和电机电流)
     // // 也有可能需要从switch-case中独立出来
     // case LOAD_REVERSE:
     //     DJIMotorOuterLoop(loader, SPEED_LOOP);
